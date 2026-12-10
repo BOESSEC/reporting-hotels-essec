@@ -526,7 +526,9 @@ def bilan():
     output(deck,hotel+' — '+per,sections,notes,word,docmodel,ctx)
 
 if __name__=='__main__':
-    st.set_page_config(page_title='Reporting propriétaires')
+    LOGO = Path(__file__).parent / 'stay_brief_logo.png'
+    st.set_page_config(page_title='Stay Brief · Reporting propriétaires', page_icon=str(LOGO))
+    st.image(str(LOGO), width=260)
     st.title('Reporting propriétaires')
     mode=st.radio('Objectif',['Présenter les résultats','Faire valider un budget'])
     try:
