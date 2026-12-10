@@ -31,6 +31,7 @@ def model_input(mode):
         help='Le fichier remplace le modèle enregistré pour ce rapport.')
     doc = st.file_uploader('Déposer un modèle Word pour la synthèse (facultatif)', type=['docx'], key='doc_'+mode)
     st.caption('Modèle PowerPoint actif · '+(ppt.name if ppt else ('En Suite — Budget' if mode=='budget' else 'Bilan propriétaire')))
+    if doc:st.caption('Modèle Word personnalisé : conservez votre mise en page et placez {{rapport}} dans le corps ou une cellule. Sans ce repère, le rapport est ajouté en fin de document. Repères facultatifs : {{titre}} et {{notes}}.')
     return (BytesIO(ppt.getvalue()) if ppt else MODELS/(mode+'.pptx'),
             BytesIO(doc.getvalue()) if doc else MODELS/'synthese.docx')
 
@@ -53,18 +54,160 @@ def word_heading(doc, text, level):
     run.font.size = WordPt(22 if level == 0 else 14)
     return paragraph
 
-def output(deck, title, sections, notes, word, docmodel):
+def set_paragraph(p,text):
+    if p.runs:
+        p.runs[0].text=str(text)
+        for r in p.runs[1:]:r.text=''
+    else:p.add_run().text=str(text)
+
+def set_frame(frame,text):
+    p,*rest=frame.paragraphs
+    set_paragraph(p,text)
+    for extra in rest:extra._p.getparent().remove(extra._p)
+
+def remove_item(item):
+    node=item._element
+    node.getparent().remove(node)
+
+def word_paragraphs(doc):
+    yield from doc.paragraphs
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:yield from word_paragraphs(cell)
+
+def update_image(p,values,pie):
+    from PIL import Image,ImageDraw,ImageFont
+    embeds=p._p.xpath('.//a:blip')
+    if not embeds:return
+    part=p.part.related_parts[embeds[0].get(qn('r:embed'))]
+    with Image.open(BytesIO(part.blob)) as original:w,h=original.size
+    im=Image.new('RGB',(w,h),'white');draw=ImageDraw.Draw(im)
+    try:font=ImageFont.truetype('DejaVuSans.ttf',max(10,int(h*.07)))
+    except OSError:font=ImageFont.load_default()
+    if values and sum(values.values()):
+        angle=-90;step=(w-20)/len(values)
+        for i,(k,v) in enumerate(values.items()):
+            if pie:
+                end=angle+360*v/sum(values.values());sz=min(h-10,int(w*.27))
+                draw.pieslice((2,2,sz,sz),angle,end,fill=['#afbab4','#185848','#76a188','#bc9e65'][i%4]);angle=end
+                draw.text((sz+10,i*h/len(values)),f'{k}   {v}   {v/sum(values.values()):.1%}',font=font,fill='black')
+            else:
+                x=10+i*step;base=h*.74
+                draw.rectangle((x,base-base*.94*v/max(values.values()),x+step*.67,base),fill='#256548')
+                draw.text((x,base+2),k[:2] if len(k)==10 else k,font=font,fill='black')
+                if len(k)==10:
+                    tile=Image.new('RGBA',(52,26))
+                    day=datetime.strptime(k,'%d/%m/%Y')
+                    ImageDraw.Draw(tile).text((0,0),['lun','mar','mer','jeu','ven','sam','dim'][day.weekday()],font=font,fill='black')
+                    tile=tile.rotate(45,expand=True);im.paste(tile,(int(x)-7,int(base)+8),tile)
+    out=BytesIO();im.save(out,format='PNG');part._blob=out.getvalue()
+
+def word_template(doc,title,sections,notes,ctx):
+    ps=doc.paragraphs
+    known=(len(ps)>=22 and ps[11].text=='Pilotage commercial' and len(doc.tables)>=2 and doc.tables[1].cell(0,1).tables)
+    if not known:
+        marker=False;note_marker=False
+        for p in word_paragraphs(doc):
+            old=p.text
+            if any(k in old for k in ('{{rapport}}','{{notes}}','{{titre}}')):
+                marker|='{{rapport}}' in old;note_marker|='{{notes}}' in old
+                set_paragraph(p,old.replace('{{rapport}}','\n\n'.join(k+'\n'+v for k,v in sections)).replace('{{titre}}',title).replace('{{notes}}',notes))
+        if not marker:
+            word_heading(doc,title,0)
+            for k,v in sections:word_heading(doc,k,2);doc.add_paragraph(v)
+        if notes and not note_marker:doc.add_paragraph(notes)
+        return
+    def write(i,value):set_paragraph(ps[i],value)
+    write(0,title);write(1,ctx['footer'] if ctx else 'Synthèse du budget')
+    write(20,'Notes du manager');write(21,notes)
+    if not ctx:
+        keep={0,1,20,21}
+        for (h,b),(name,val) in zip([(8,9),(13,14)],sections):
+            write(h,name);write(b,val);keep.update([h,b])
+        for i,p in enumerate(ps):
+            if i not in keep:remove_item(p)
+        for tab in list(doc.tables):remove_item(tab)
+        return
+    ix=ctx['indices'];tab,split=doc.tables[:2];values=ctx['tot']
+    remove_item(ps[2])
+    for j,key in enumerate(['N CA TTC','N RN','N TO','N PM']):
+        val=values[key];stxt=[number(val)+' €',str(val),number(val,True),number(val)+' €'][j]
+        set_paragraph(tab.cell(1,j).paragraphs[0],stxt if (0 if j==0 else 1) in ix else '—')
+    if not {0,1}.intersection(ix):remove_item(tab)
+    parts=dict(zip(ix,sections));write(3,parts.get(0,('',''))[1])
+    if 1 in ix:
+        write(4,'Chambres vendues par '+('mois' if ctx['quarter'] else 'jour'))
+        update_image(ps[5],ctx['counts'],False);write(6,parts[1][1])
+    else:
+        for i in [4,5,6]:remove_item(ps[i])
+    if 2 in ix:update_image(split.cell(0,0).paragraphs[0],ctx['segments'],True)
+    else:
+        for run in split.cell(0,0).paragraphs[0].runs:run.clear()
+    rooms=split.cell(0,1).tables[0]
+    if 3 in ix:
+        from copy import deepcopy
+        sample=deepcopy(rooms.rows[1]._tr)
+        for row in list(rooms.rows)[1:]:rooms._tbl.remove(row._tr)
+        for name,n,pm in ctx['rooms']:
+            rooms._tbl.append(deepcopy(sample))
+            for cell,value in zip(rooms.rows[-1].cells,(name,str(n),number(pm)+' €')):set_paragraph(cell.paragraphs[0],value)
+    else:remove_item(rooms)
+    if not {2,3}.intersection(ix):remove_item(split);remove_item(ps[7])
+    else:write(7,' et '.join(parts[i][0] for i in [2,3] if i in parts))
+    write(9,' '.join(b for a,b in ctx['texts'] if b));write(12,ctx['footer'])
+    write(14,ctx['strategy']);write(17,ctx['actions'])
+    for i in [16,18,19]:remove_item(ps[i])
+    if 4 not in ix:
+        for i in [13,14,15,17]:remove_item(ps[i])
+
+def rm_template_layout(deck,indices):
+    ref=Presentation(MODELS/'bilan.pptx')
+    if len(deck.slides)!=len(ref.slides):return False
+    for i in indices:
+        actual={s.shape_id:(s.has_chart,s.has_text_frame) for s in deck.slides[i].shapes}
+        if any(actual.get(s.shape_id)!=(s.has_chart,s.has_text_frame) for s in ref.slides[i].shapes):return False
+    return True
+
+def fill_rm(deck,ctx,sections,custom):
+    from pptx.chart.data import CategoryChartData
+    if custom:
+        for (page,id),(label,body) in zip(custom,sections):
+            shape=next(s for s in deck.slides[page].shapes if s.shape_id==id)
+            set_frame(shape.text_frame,ctx['hotel']+' · '+ctx['footer']+'\n'+label+'\n'+body)
+        clear_slides(deck,[i for i,_ in custom]);return
+    for i,(body,insight) in zip(ctx['indices'],ctx['texts']):
+        shapes={s.shape_id:s for s in deck.slides[i].shapes}
+        def put(id,val):set_frame(shapes[id].text_frame,val)
+        def chart(id,vals):
+            if not vals:remove_item(shapes[id]);return
+            d=CategoryChartData();d.categories=list(vals);d.add_series('Nuitées',list(vals.values()));shapes[id].chart.replace_data(d)
+        put(2,ctx['hotel']);put(6,ctx['footer'])
+        if i==0:
+            money,sep,change=body.partition(' · ');put(7,money);put(8,'Chiffre d’affaires hébergement TTC');put(9,change);put(10,insight)
+        elif i==1:
+            put(7,body.replace('\n',' · '));chart(8,ctx['counts']);put(9,insight)
+        elif i in (2,3):
+            lines=body.splitlines();limit=4 if i==2 else 3
+            if i==2:chart(7,ctx['segments'])
+            for j in range(limit):
+                ids=[8+j*3,9+j*3,10+j*3] if i==2 else list(range(11+j*4,15+j*4))
+                if j>=len(lines):
+                    for id in ids:remove_item(shapes[id])
+                elif i==2:
+                    n,_,v=lines[j].partition(' · ');put(ids[1],n);put(ids[2],v)
+                else:
+                    n,v,pm=lines[j].split(' · ',2);put(ids[0],n);put(ids[1],v.split()[0]);put(ids[2],pm)
+            put(20 if i==2 else 23,'\n'.join(lines[limit:]+[insight]))
+        else:
+            for id in [9,10,20,22,23,24]:put(id,'')
+            put(11,ctx['strategy']);put(21,ctx['actions']);put(25,'\n'.join(x for x in [ctx['notes'],insight] if x))
+    clear_slides(deck,ctx['indices'])
+
+def output(deck, title, sections, notes, word, docmodel, ctx=None):
     st.download_button('Télécharger le PowerPoint', binary(deck), 'Presentation.pptx',on_click='ignore')
     if word:
         doc=Document(docmodel)
-        for node in list(doc._element.body):
-            if node.tag.rsplit('}',1)[-1]!='sectPr':doc._element.body.remove(node)
-        word_heading(doc,title,0)
-        for label,body in sections:
-            word_heading(doc,label,2)
-            doc.add_paragraph(body)
-        word_heading(doc,'Notes du manager',2)
-        doc.add_paragraph(notes)
+        word_template(doc,title,sections,notes,ctx)
         st.download_button('Télécharger la synthèse Word',binary(doc),'Synthese.docx',on_click='ignore')
 
 def budget_blocks(rows):
@@ -133,11 +276,10 @@ def budget():
         slide=deck.slides[indexes[idx]]
         tab=next(s.table for s in slide.shapes if s.has_table)
         data,perc,block=table_data[idx]
-        for c,month in enumerate(block['mois'],1):tab.cell(0,c).text=str(month)
+        for c,month in enumerate(block['mois'],1):set_frame(tab.cell(0,c).text_frame,month)
         for r,values in enumerate(data):
             for c,val in enumerate(values,1):
-                cell=tab.cell(r+1,c);cell.text=number(val,r in perc)
-                cell.text_frame.paragraphs[0].font.size=Pt(8)
+                cell=tab.cell(r+1,c);set_frame(cell.text_frame,number(val,r in perc))
         for shape in slide.shapes:
             if shape.has_text_frame:
                 for p in shape.text_frame.paragraphs:
@@ -150,11 +292,11 @@ def budget():
         for r in range(1,tab.rows.__len__()):
             label=tab.cell(r,0).text
             import re
-            tab.cell(r,0).text=re.sub(r'202[4-7]', lambda m:str(int(m[0])+year-2027),label)
+            set_frame(tab.cell(r,0).text_frame,re.sub(r'202[4-7]', lambda m:str(int(m[0])+year-2027),label))
         label='Atterrissage' if idx==4 else 'Budget proposé'
         sections.append((label,hotel+' · CA hébergement TTC : '+number(block[revenue][-1])+' €'))
         for shape in slide.shapes:
-            if shape.has_text_frame and 'En Suite.' in shape.text:shape.text=hotel+' · '+str(year if idx==10 else year-1)
+            if shape.has_text_frame and 'En Suite.' in shape.text:set_frame(shape.text_frame,hotel+' · '+str(year if idx==10 else year-1))
         if analyse:
             box=slide.shapes.add_textbox(int(deck.slide_width*.05),int(deck.slide_height*.91),int(deck.slide_width*.88),int(deck.slide_height*.04))
             box.text_frame.text=sections[-1][1]
@@ -208,7 +350,23 @@ def bilan():
         strategy=st.text_area('Stratégie générale à partager avec le propriétaire')
         actions=st.text_area('Actions du mois à partager avec le propriétaire',help='Une situation et la réponse apportée. Gardez les seuils et restrictions dans les notes internes.')
     notes=st.text_area('Contexte à partager avec le propriétaire (facultatif)')
-    if not hotel or not any(choices.values()) or not st.button('Générer la présentation'):return
+    if not hotel or not any(choices.values()):return
+    deck=Presentation(pptmodel)
+    active=[i for i,v in enumerate(choices.values()) if v]
+    if not len(deck.slides):st.error('Le modèle ne contient aucune slide.');return
+    mapping=[]
+    if not rm_template_layout(deck,active):
+        st.caption('Modèle personnel : associez chaque rubrique à une slide et à sa zone de texte. Les autres éléments de la slide sont conservés. Choisissez des slides distinctes.')
+        for i in active:
+            label=list(choices)[i]
+            page=st.selectbox('Slide pour '+label,list(range(len(deck.slides))),index=min(i,len(deck.slides)-1),format_func=lambda n:f'Slide {n+1}')
+            shapes={s.shape_id:s for s in deck.slides[page].shapes if s.has_text_frame}
+            if not shapes:st.warning('Ajoutez une zone de texte dans cette slide pour accueillir les résultats.');return
+            field=st.selectbox('Zone à remplir · '+label,list(shapes),format_func=lambda k:shapes[k].text[:75] or shapes[k].name)
+            mapping.append((page,field))
+        if len(set(i for i,_ in mapping))!=len(mapping):
+            st.info('Choisissez une slide distincte par rubrique ou décochez une rubrique.');return
+    if not st.button('Générer la présentation'):return
     sections=[];texts=[];indices=[]
     def add(idx,label,body,insight=''):
         if not choices[label]:return
@@ -234,65 +392,19 @@ def bilan():
         maximum=max(volumes,default=(0,''))
         add(idx,name,'\n'.join(parts),f'{maximum[1]} représente {maximum[0]} nuitées.' if maximum[1] else '')
     add(4,'Stratégie et actions RM','\n'.join(x for x in (strategy,actions,notes) if x))
-    deck=Presentation(pptmodel)
-    if not len(deck.slides):
-        st.error('Le modèle PowerPoint doit contenir au moins une slide de référence.');return
-    from pptx.enum.shapes import MSO_SHAPE_TYPE
-    from pptx.chart.data import CategoryChartData
-    from pptx.enum.chart import XL_CHART_TYPE
-    from pptx.dml.color import RGBColor
-    from copy import deepcopy
-    # Keep model masters, backgrounds and decorative shapes, replacing sample business content.
-    originals=list(deck.slides)
-    for pos,(label,_) in enumerate(sections):
-        idx=indices[pos];src=originals[min(idx,len(originals)-1)]
-        slide=deck.slides.add_slide(src.slide_layout)
-        for shape in list(slide.shapes):
-            e=shape._element;e.getparent().remove(e)
-        if src.background._element.bg is not None:
-            background=deepcopy(src.background._element.bg)
-            for el in background.iter():
-                for attr in [qn('r:embed'),qn('r:link')]:
-                    rid=el.get(attr)
-                    if rid:
-                        rel=src.part.rels[rid]
-                        target=rel.target_ref if rel.is_external else rel.target_part
-                        el.set(attr,slide.part.relate_to(target,rel.reltype,rel.is_external))
-            slide._element.cSld.insert(0,background)
-        samples=[x for x in src.shapes if x.has_text_frame and x.text.strip()]
-        for shape in src.shapes:
-            if shape.shape_type==MSO_SHAPE_TYPE.AUTO_SHAPE and not shape.text:
-                slide.shapes._spTree.insert_element_before(deepcopy(shape._element),'p:extLst')
-        def write(txt,x,y,w,h,size,sample=0,bold=False):
-            shape=slide.shapes.add_textbox(int(deck.slide_width*x),int(deck.slide_height*y),int(deck.slide_width*w),int(deck.slide_height*h))
-            shape.text_frame.word_wrap=True;shape.text=txt
-            for para in shape.text_frame.paragraphs:
-                if samples:
-                    ref=samples[min(sample,len(samples)-1)].text_frame.paragraphs[0].font
-                    if ref.name:para.font.name=ref.name
-                    if ref.color.type is not None and str(ref.color.type).startswith('RGB'):para.font.color.rgb=ref.color.rgb
-                para.font.bold=bold;para.font.size=Pt(size)
-        body,insight=texts[pos]
-        write(hotel,.045,.02,.9,.09,21,0,True);write(label,.045,.13,.91,.11,30,1,True)
-        write(body,.05,.27,.9,.49,18 if len(body)<270 else 13,5)
-        if idx==1 and dates:
-            activity=[dict(zip(head,r)) for r in tables['N'][1] if isinstance(r[0],datetime)]
-            counts={}
-            for rec in activity:
-                day=rec['N'];label=day.strftime('%m/%Y' if periodicity=='Trimestriel' else '%d/%m')
-                counts[label]=counts.get(label,0)+(rec['N RN'] or 0)
-            data=CategoryChartData();data.categories=list(counts);data.add_series('Nuitées',list(counts.values()))
-            slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED,int(deck.slide_width*.05),int(deck.slide_height*.49),int(deck.slide_width*.88),int(deck.slide_height*.29),data)
-        if idx==2:
-            records=[r for r in tables['Segmentation 2'][1] if r[0]!='Total' and r[tables['Segmentation 2'][0].index('N RN')]]
-            if records:
-                data=CategoryChartData();data.categories=[str(r[0] or 'Non renseigné') for r in records];data.add_series('Nuitées',[r[tables['Segmentation 2'][0].index('N RN')] for r in records])
-                slide.shapes.add_chart(XL_CHART_TYPE.PIE,int(deck.slide_width*.60),int(deck.slide_height*.29),int(deck.slide_width*.34),int(deck.slide_height*.46),data)
-        write(insight,.05,.79,.9,.10,15)
-        write(per+' · '+rm,.05,.92,.9,.06,11,4)
-    for idx in reversed(range(len(originals))):
-        elem=deck.slides._sldIdLst[idx];deck.part.drop_rel(elem.rId);deck.slides._sldIdLst.remove(elem)
-    output(deck,hotel+' — '+per,sections,notes,word,docmodel)
+    counts={}
+    for row in tables['N'][1]:
+        if isinstance(row[0],datetime):
+            label=row[0].strftime('%m/%Y' if periodicity=='Trimestriel' else '%d/%m/%Y')
+            counts[label]=counts.get(label,0)+(row[head.index('N RN')] or 0)
+    def details(key):
+        if key not in tables:return []
+        h,rows=tables[key]
+        return [(str(r[0] or 'Non renseigné'),r[h.index('N RN')] or 0,r[h.index('N PM')]) for r in rows if r[0]!='Total' and r[h.index('N RN')]]
+    ctx=dict(indices=indices,tot=tot,texts=texts,counts=counts,segments={n:v for n,v,_ in details('Segmentation 2')},
+        rooms=details('Categ. chambre'),quarter=periodicity=='Trimestriel',hotel=hotel,footer=per+' · '+rm,strategy=strategy,actions=actions,notes=notes)
+    fill_rm(deck,ctx,sections,mapping)
+    output(deck,hotel+' — '+per,sections,notes,word,docmodel,ctx)
 
 if __name__=='__main__':
     st.set_page_config(page_title='Reporting propriétaires')
@@ -303,3 +415,4 @@ if __name__=='__main__':
         else:budget()
     except (BadZipFile,ValueError,TypeError,KeyError,StopIteration,IndexError) as err:
         st.error('Vérifiez que le classeur reprend la structure de l’exemple. Champ concerné : '+str(err))
+
