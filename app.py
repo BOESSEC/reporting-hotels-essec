@@ -218,10 +218,17 @@ def ai_settings():
     enabled=st.checkbox('Rédiger les commentaires par IA (OpenAI)',value=False,disabled=not bool(key),
         help='Un appel pour les rubriques cochées. Seuls leurs indicateurs et le contexte destiné au propriétaire sont transmis.')
     if not key:st.caption('Analyse IA disponible après configuration de OPENAI_API_KEY dans les secrets Streamlit.')
+    elif not enabled:st.caption('Cochez cette case pour inclure des commentaires rédigés par OpenAI.')
     if key and st.button('Tester la connexion IA',help='Un appel court sur une donnée fictive, sans utiliser votre rapport.'):
         if write_analysis([{'rubrique':'Test technique','nuitées fictives':10}],'',key,test=True):
             st.success('Connexion IA validée avec une donnée fictive.')
     return enabled,key
+
+
+def show_ai_comments(comments):
+    st.success(f'Analyse IA intégrée à l’export ({len(comments)} commentaires).')
+    for label, comment in comments:
+        st.text(f'{label} — {comment}')
 
 def write_analysis(facts,context,key,test=False):
     import json,urllib.request,urllib.error,hashlib
@@ -381,6 +388,8 @@ def budget():
             box.text_frame.text=generated.get(idx,sections[-1][1])
             box.text_frame.paragraphs[0].font.size=Pt(10)
     clear_slides(deck,[indexes[i] for i in selected])
+    if generated:
+        show_ai_comments([('Atterrissage' if i == 4 else 'Budget proposé', generated[i]) for i in selected])
     output(deck,hotel+' — Budget '+str(year),sections,notes,word,docmodel)
 
 def bilan():
@@ -472,6 +481,7 @@ def bilan():
         maximum=max(volumes,default=(0,''))
         add(idx,name,'\n'.join(parts),f'{maximum[1]} représente {maximum[0]} nuitées.' if maximum[1] else '')
     add(4,'Stratégie et actions RM','\n'.join(x for x in (strategy,actions,notes) if x))
+    phrases=None
     if ai:
         phrases=write_analysis([{'rubrique':label,'données':body} for (label,_),(body,_) in zip(sections,texts)],notes,api_key)
         if phrases:
@@ -490,6 +500,8 @@ def bilan():
     ctx=dict(indices=indices,tot=tot,texts=texts,counts=counts,segments={n:v for n,v,_ in details('Segmentation 2')},
         rooms=details('Categ. chambre'),quarter=periodicity=='Trimestriel',hotel=hotel,footer=per+' · '+rm,strategy=strategy,actions=actions,notes=notes)
     fill_rm(deck,ctx,sections,mapping)
+    if phrases:
+        show_ai_comments([(label, phrase) for (label, _), phrase in zip(sections, phrases)])
     output(deck,hotel+' — '+per,sections,notes,word,docmodel,ctx)
 
 if __name__=='__main__':
