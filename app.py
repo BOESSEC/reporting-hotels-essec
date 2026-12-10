@@ -320,8 +320,9 @@ def budget():
     revenue, revpar = 'CA hébergement TTC','RevPAR TTC'
     st.write('Mois prévisionnels de l’atterrissage : '+', '.join(m for m in forecast['mois'][:12] if '*' in str(m)))
     st.metric('Budget hébergement TTC',number(proposed[revenue][-1])+' €')
-    first = st.checkbox('Atterrissage',True)
-    second = st.checkbox('Budget proposé',True)
+    st.caption('Le PowerPoint conserve toutes les slides du modèle. Cochez les tableaux à remplir depuis Excel.')
+    first = st.checkbox('Remplir le tableau Atterrissage',True)
+    second = st.checkbox('Remplir le tableau Budget proposé',True)
     analyse = st.checkbox('Ajouter un commentaire factuel automatique',False,key='analyse_budget')
     ai,key=ai_settings()
     word = st.checkbox('Ajouter une synthèse propriétaire')
@@ -330,6 +331,22 @@ def budget():
     def diff(a,b):
         return [v/u-1 if u else None for v,u in zip(a[revenue],b[revenue])]
     deck = Presentation(pptmodel)
+    from copy import deepcopy
+    import re
+
+    def fill_cell(cell, value):
+        paragraph = cell.text_frame.paragraphs[0]
+        if paragraph.runs:
+            set_paragraph(paragraph, value)
+            return
+        end_style = paragraph._p.find(qn('a:endParaRPr'))
+        run = paragraph.add_run()
+        run.text = str(value)
+        if end_style is not None:
+            run_style = deepcopy(end_style)
+            run_style.tag = qn('a:rPr')
+            run._r.insert(0,run_style)
+
     indexes={}
     for i,slide in enumerate(deck.slides):
         for shape in slide.shapes:
@@ -337,8 +354,8 @@ def budget():
                 tab=shape.table
                 labels=' '.join(tab.cell(r,0).text.upper() for r in range(len(tab.rows)))
                 if len(tab.columns)>=14 and len(tab.rows)>=10:
-                    if 'BUDGET TOTAL' in labels:indexes[10]=i
-                    elif 'REVPAR' in labels and 'BUDGET' in labels:indexes[4]=i
+                    if 'BUDGET TOTAL' in labels:indexes[10]=(i,tab)
+                    elif 'REVPAR' in labels and 'BUDGET' in labels:indexes[4]=(i,tab)
     needed=([4] if first else [])+([10] if second else [])
     if any(idx not in indexes for idx in needed):
         st.error('Le modèle budget doit contenir les tableaux En Suite des rubriques cochées (12 mois et total). Utilisez le modèle enregistré ou une copie personnalisée de celui-ci.');return
@@ -346,6 +363,11 @@ def budget():
         4:([forecast[revenue],forecast[revpar],older[revenue],older[revpar],actual[revenue],actual[revpar],diff(forecast,older),diff(forecast,actual),diff(forecast,initial)],{6,7,8},forecast),
         10:([proposed['Taux d’occupation'],proposed['Prix moyen TTC'],proposed[revpar],proposed[revenue],proposed['CA total avec extras et taxes'],actual[revenue],forecast[revenue],diff(proposed,actual),diff(proposed,forecast)],{0,7,8},proposed)}
     selected = ([4] if first else [])+([10] if second else [])
+    if len(deck.slides):
+        for shape in deck.slides[0].shapes:
+            if shape.has_text_frame and re.fullmatch(r"nom de l[’']h[oô]tel", shape.text.strip(), re.IGNORECASE):
+                set_frame(shape.text_frame,hotel)
+
     sections=[]
     generated={}
     if ai:
@@ -358,13 +380,16 @@ def budget():
             ai=False
             st.warning('Export disponible avec les chiffres validés, sans commentaire IA.')
     for idx in selected:
-        slide=deck.slides[indexes[idx]]
-        tab=next(s.table for s in slide.shapes if s.has_table)
+        page,tab=indexes[idx]
+        slide=deck.slides[page]
         data,perc,block=table_data[idx]
-        for c,month in enumerate(block['mois'],1):set_frame(tab.cell(0,c).text_frame,month)
+        for c,month in enumerate(block['mois'][:12],1):
+            cell=tab.cell(0,c)
+            label=cell.text.strip().rstrip('*') or str(month).rstrip('*')
+            fill_cell(cell,label+('*' if str(month).endswith('*') else ''))
         for r,values in enumerate(data):
             for c,val in enumerate(values,1):
-                cell=tab.cell(r+1,c);set_frame(cell.text_frame,number(val,r in perc))
+                fill_cell(tab.cell(r+1,c),number(val,r in perc))
         for shape in slide.shapes:
             if shape.has_text_frame:
                 for p in shape.text_frame.paragraphs:
@@ -376,18 +401,14 @@ def budget():
                         run.text=old
         for r in range(1,tab.rows.__len__()):
             label=tab.cell(r,0).text
-            import re
-            set_frame(tab.cell(r,0).text_frame,re.sub(r'202[4-7]', lambda m:str(int(m[0])+year-2027),label))
+            fill_cell(tab.cell(r,0),re.sub(r'202[4-7]', lambda m:str(int(m[0])+year-2027),label))
         label='Atterrissage' if idx==4 else 'Budget proposé'
         sections.append((label,hotel+' · CA hébergement TTC : '+number(block[revenue][-1])+' €'))
-        for shape in slide.shapes:
-            if shape.has_text_frame and 'En Suite.' in shape.text:set_frame(shape.text_frame,hotel+' · '+str(year if idx==10 else year-1))
         if ai:sections[-1]=(label,sections[-1][1]+'\n'+generated[idx])
         if analyse or ai:
             box=slide.shapes.add_textbox(int(deck.slide_width*.05),int(deck.slide_height*.91),int(deck.slide_width*.88),int(deck.slide_height*.04))
             box.text_frame.text=generated.get(idx,sections[-1][1])
             box.text_frame.paragraphs[0].font.size=Pt(10)
-    clear_slides(deck,[indexes[i] for i in selected])
     if generated:
         show_ai_comments([('Atterrissage' if i == 4 else 'Budget proposé', generated[i]) for i in selected])
     output(deck,hotel+' — Budget '+str(year),sections,notes,word,docmodel)
