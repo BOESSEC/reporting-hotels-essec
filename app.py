@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 from pptx import Presentation
 from pptx.util import Pt
 from docx import Document
+from docx.shared import Pt as WordPt
 
 def number(n, percent=False):
     if n is None:
@@ -39,17 +40,30 @@ def clear_slides(deck, keep=()):
         if i not in keep:
             item=ids[i];deck.part.drop_rel(item.rId);ids.remove(item)
 
+def word_heading(doc, text, level):
+    from docx.enum.style import WD_STYLE_TYPE
+    name = 'Title' if level == 0 else f'Heading {level}'
+    if name in doc.styles and doc.styles[name].type == WD_STYLE_TYPE.PARAGRAPH:
+        return doc.add_paragraph(text, style=name)
+    # Use the template's default font when the named paragraph style is absent.
+    paragraph = doc.add_paragraph()
+    paragraph.paragraph_format.keep_with_next = True
+    run = paragraph.add_run(text)
+    run.bold = True
+    run.font.size = WordPt(22 if level == 0 else 14)
+    return paragraph
+
 def output(deck, title, sections, notes, word, docmodel):
     st.download_button('Télécharger le PowerPoint', binary(deck), 'Presentation.pptx',on_click='ignore')
     if word:
         doc=Document(docmodel)
         for node in list(doc._element.body):
             if node.tag.rsplit('}',1)[-1]!='sectPr':doc._element.body.remove(node)
-        doc.add_heading(title,0)
+        word_heading(doc,title,0)
         for label,body in sections:
-            doc.add_heading(label,2)
+            word_heading(doc,label,2)
             doc.add_paragraph(body)
-        doc.add_heading('Notes du manager',2)
+        word_heading(doc,'Notes du manager',2)
         doc.add_paragraph(notes)
         st.download_button('Télécharger la synthèse Word',binary(doc),'Synthese.docx',on_click='ignore')
 
